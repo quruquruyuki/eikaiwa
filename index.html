@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="英会話">
 <meta name="theme-color" content="#ffffff">
@@ -127,6 +127,9 @@
   .flash .q { font-size:18px; line-height:1.6; }
   .flash .a { font-size:20px; font-weight:600; line-height:1.6; margin-top:14px; }
 </style>
+<!-- 画面の拡大を止める（2本指・ダブルタップ・入力時の自動拡大） -->
+<style>html,body{touch-action:manipulation}input,textarea,select{font-size:16px !important}</style>
+<script>["gesturestart","gesturechange"].forEach(t=>document.addEventListener(t,e=>e.preventDefault(),{passive:false}));</script>
 </head>
 <body>
 
