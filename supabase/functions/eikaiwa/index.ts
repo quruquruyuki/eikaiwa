@@ -393,12 +393,67 @@ async function handwriting(b: any) {
   return { text, usd };
 }
 
+// ---------- Gemini の読み上げ（Interactions API） ----------
+// 文章は一字一句そのまま読む。style は読み方の指示（読み上げられない）。
+// 返すのは WAV（ヘッダーなしの PCM が来たときはここで WAV にする）
+const GEMINI_VOICES = ["Zephyr", "Puck", "Charon", "Kore", "Fenrir", "Leda", "Orus", "Aoede", "Callirrhoe", "Autonoe", "Enceladus", "Iapetus", "Umbriel", "Algieba", "Despina", "Erinome", "Algenib", "Rasalgethi", "Laomedeia", "Achernar", "Alnilam", "Schedar", "Gacrux", "Pulcherrima", "Achird", "Zubenelgenubi", "Vindemiatrix", "Sadachbia", "Sadaltager", "Sulafat"];
+function wavFromPcm(pcm: Uint8Array, rate: number) {
+  const h = new DataView(new ArrayBuffer(44));
+  const w = (o: number, s: string) => { for (let i = 0; i < s.length; i++) h.setUint8(o + i, s.charCodeAt(i)); };
+  w(0, "RIFF"); h.setUint32(4, 36 + pcm.length, true); w(8, "WAVE"); w(12, "fmt ");
+  h.setUint32(16, 16, true); h.setUint16(20, 1, true); h.setUint16(22, 1, true);
+  h.setUint32(24, rate, true); h.setUint32(28, rate * 2, true); h.setUint16(32, 2, true); h.setUint16(34, 16, true);
+  w(36, "data"); h.setUint32(40, pcm.length, true);
+  const out = new Uint8Array(44 + pcm.length); out.set(new Uint8Array(h.buffer), 0); out.set(pcm, 44); return out;
+}
+function b64ToBytes(b64: string) { const bin = atob(b64); const u = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i); return u; }
+async function geminiTts(opts: { key: string; model: string; text: string; voice: string; style: string; rate?: number }) {
+  if (!opts.key) throw new Error("GEMINI_API_KEY が設定されていません");
+  const voice = GEMINI_VOICES.includes(opts.voice) ? opts.voice : "Kore";
+  const rate = opts.rate ?? 24000;
+  const call = (fmt: Record<string, unknown>) => fetch("https://generativelanguage.googleapis.com/v1beta/interactions", {
+    method: "POST",
+    headers: { "x-goog-api-key": opts.key, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      model: opts.model,
+      input: [{ type: "user_input", content: [{ type: "text", text: opts.text, annotations: [{ type: "speech_metadata", style: opts.style }] }] }],
+      response_format: fmt,
+      generation_config: { speech_config: [{ voice }] },
+    }),
+  });
+  // 標準の WAV（24kHz）で受け取る（PCMの指定はこのAPIでは断られた。2026-12-23 確認）
+  const r = await call({ type: "audio" });
+  const t = await r.text();
+  if (!r.ok) throw new Error(`読み上げ (${r.status}): ${t.slice(0, 200)}`);
+  // deno-lint-ignore no-explicit-any
+  const d: any = JSON.parse(t);
+  // deno-lint-ignore no-explicit-any
+  const steps: any[] = (d.steps ?? []).filter((s: any) => s.type === "model_output");
+  // deno-lint-ignore no-explicit-any
+  const block = steps.flatMap((s: any) => s.content ?? []).filter((c: any) => c.type === "audio" && c.data).pop();
+  if (!block) throw new Error("読み上げの音声を受け取れませんでした");
+  const bytes = b64ToBytes(block.data);
+  const mime = String(block.mime_type || "");
+  const isWav = /wav/i.test(mime) || (bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46);
+  const m = mime.match(/rate=(\d+)/);
+  const wav = isWav ? bytes : wavFromPcm(bytes, m ? Number(m[1]) : rate);
+  const outTok = Number(d.usage?.total_output_tokens ?? 0), inTok = Number(d.usage?.total_input_tokens ?? 0);
+  return { wav, inTok, outTok };
+}
+
 // ---------- 読み上げ ----------
+// モデル名が gemini で始まるときは Gemini、それ以外は OpenAI（gpt-4o-mini-tts は 2027-01-06 に提供終了）
 async function tts(b: any) {
   const text = String(b.text ?? "").slice(0, 1500);
   if (!text.trim()) throw new Error("読み上げる文がありません");
-  const model = await setting("tts_model", "gpt-4o-mini-tts");
-  const voice = b.voice || await setting("tts_voice", "alloy");
+  const model = await setting("tts_model", "gemini-3.8-flash-tts");
+  const voice = b.voice || await setting("tts_voice", "Kore");
+  if (model.startsWith("gemini")) {
+    const gv = GEMINI_VOICES.includes(b.voice) ? b.voice : await setting("tts_voice", "Kore");
+    const { wav } = await geminiTts({ key: env("GEMINI_API_KEY"), model, text, voice: gv,
+      style: "Read exactly as written in clear, natural American English at a moderate pace, like a friendly English teacher." });
+    return { audio: encodeBase64(wav), mime: "audio/wav" };
+  }
   const body: any = { model, voice, input: text, response_format: "mp3" };
   if (model.includes("tts") && !model.startsWith("tts-")) body.instructions = "Speak clear, natural American English at a moderate pace, like a friendly teacher.";
   const r = await fetch("https://api.openai.com/v1/audio/speech", {

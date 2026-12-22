@@ -306,9 +306,10 @@
   <h3>設定</h3>
     <label>読み上げの声</label>
   <select id="sVoice">
-    <option value="alloy">alloy（落ち着いた声）</option><option value="nova">nova（明るい女性）</option><option value="shimmer">shimmer（やわらかい女性）</option>
-    <option value="coral">coral（女性）</option><option value="sage">sage（女性）</option><option value="echo">echo（男性）</option>
-    <option value="onyx">onyx（低い男性）</option><option value="ash">ash（男性）</option><option value="fable">fable（イギリス風）</option>
+    <option value="Kore">Kore（しっかり・落ち着いた）</option><option value="Achird">Achird（親しみやすい）</option><option value="Puck">Puck（明るい）</option>
+    <option value="Aoede">Aoede（さわやか）</option><option value="Sulafat">Sulafat（あたたかい）</option><option value="Charon">Charon（説明が上手）</option>
+    <option value="Iapetus">Iapetus（はっきり）</option><option value="Vindemiatrix">Vindemiatrix（やさしい）</option><option value="Zephyr">Zephyr（明るく軽やか）</option>
+    <option value="Fenrir">Fenrir（元気）</option><option value="Gacrux">Gacrux（大人っぽい）</option>
     <option value="device">端末の声（無料・オフライン）</option>
   </select>
   <label>「ゆっくり」の速さ</label>
@@ -353,8 +354,10 @@ const dayOf = iso => { const d=new Date(iso); return `${d.getFullYear()}-${Strin
 const addDays = (ymd, n) => { const d=new Date(ymd+"T00:00:00"); d.setDate(d.getDate()+n); return dayOf(d); };
 async function token() { const { data } = await sb.auth.getSession(); return data.session?.access_token; }
 
-const DEF = { dictInput:"kb", level:"b1", voice:"alloy", slow:0.7, auto:true, showJa:false };
+const DEF = { dictInput:"kb", level:"b1", voice:"Kore", slow:0.7, auto:true, showJa:false };
 let S = { ...DEF, ...JSON.parse(localStorage.getItem("ek-settings") || "{}") };
+// 以前の OpenAI の声（alloy など）は Gemini の声に移す（2026-12）
+if (!["device","Kore","Achird","Puck","Aoede","Sulafat","Charon","Iapetus","Vindemiatrix","Zephyr","Fenrir","Gacrux"].includes(S.voice)) S.voice = "Kore";
 
 // 料金の目安（今月分を端末に記録）
 let RATE = 155;
