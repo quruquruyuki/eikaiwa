@@ -94,6 +94,13 @@
   .diff .miss { color:var(--red); text-decoration:underline; text-decoration-style:wavy; text-underline-offset:4px; }
   .diff .extra { color:var(--sub); text-decoration:line-through; }
   .big { font-size:40px; font-weight:700; font-variant-numeric:tabular-nums; }
+  .pw { display:flex; flex-wrap:wrap; gap:6px 4px; font-size:22px; line-height:1.5; margin:6px 0; }
+  .pw span { padding:1px 5px; border-radius:6px; cursor:pointer; border-bottom:3px solid transparent; }
+  .pw span.g { color:#2b593f; background:var(--okbg); } .pw span.y { color:#7a4b00; background:#fdecc8; } .pw span.r { color:#5d1715; background:var(--ngbg); }
+  .pw span.sel { outline:2px solid var(--blue); }
+  .pw b.bad { color:var(--red); text-decoration:underline; text-decoration-thickness:2px; text-underline-offset:3px; font-weight:800; }
+  .pw small { font-size:11px; color:var(--sub); margin-left:2px; vertical-align:super; }
+  .wdet { background:#fff; border:1px solid var(--line); border-radius:10px; padding:10px 12px; margin-top:10px; }
   .progress { height:6px; background:var(--line); border-radius:3px; overflow:hidden; margin:8px 0 4px; }
   .progress div { height:100%; background:var(--blue); width:0; transition:.3s; }
   .player { display:flex; gap:8px; flex-wrap:wrap; margin:10px 0; }
@@ -255,6 +262,33 @@
   </main>
 </section>
 
+<!-- 発音 -->
+<section id="v-pron" class="hidden">
+  <header><h1>発音チェック</h1><button class="sm hidden" id="pronQuit">やめる</button><button class="icon" data-settings>⚙︎</button></header>
+  <main>
+    <div id="pronPick"></div>
+    <div id="pronRun" class="hidden">
+      <div class="row"><span class="tag" id="pronPos"></span><span class="hint grow" id="pronTitle"></span></div>
+      <div class="progress"><div id="pronBar"></div></div>
+      <div class="card">
+        <div class="pw" id="pEn"></div>
+        <div class="ja2" id="pJa"></div>
+      </div>
+      <div class="player">
+        <button id="pListen">▶ お手本</button>
+        <button id="pSlow">🐢 ゆっくり</button>
+        <button id="pMine" disabled>🎧 自分の声</button>
+      </div>
+      <div style="text-align:center;margin:8px 0">
+        <button class="mic" id="pGo"><span></span></button>
+        <div class="status" id="pStatus">押して英文を読み上げ、終わったらもう一度押します</div>
+      </div>
+      <div id="pResult" class="hidden card"></div>
+    </div>
+    <div id="pronDone" class="hidden"></div>
+  </main>
+</section>
+
 <!-- フレーズ帳 -->
 <section id="v-phr" class="hidden">
   <header><h1>フレーズ帳</h1><button class="sm" id="phrAdd">＋追加</button><button class="icon" data-settings>⚙︎</button></header>
@@ -297,6 +331,7 @@
   <button data-v="talk"><b>💬</b>会話</button>
   <button data-v="dict"><b>✍︎</b>聞き取り</button>
   <button data-v="shad"><b>🗣</b>シャドー</button>
+  <button data-v="pron"><b>🎯</b>発音</button>
   <button data-v="phr"><b>📒</b>フレーズ</button>
   <button data-v="log"><b>📈</b>記録</button>
 </nav>
@@ -538,10 +573,11 @@ function compare(ref, ans) {
 }
 
 // ===== 画面切り替え =====
-const VIEWS = ["login","today","talk","dict","shad","phr","log"];
+const VIEWS = ["login","today","talk","dict","shad","pron","phr","log"];
 let curView = "today";
 function show(v) {
   stopAudio();
+  if (curView === "pron" && v !== "pron" && typeof pronLeave === "function") pronLeave();
   for (const x of VIEWS) $("v-"+x).classList.toggle("hidden", x !== v);
   $("tabs").classList.toggle("hidden", v === "login");
   $("talkDock").classList.toggle("hidden", !(v === "talk" && talk.active));
@@ -550,6 +586,7 @@ function show(v) {
   if (v === "phr" && !courseTask) renderPhrases(); if (v === "log") renderLog(); if (v === "today") renderToday();
   if (v === "dict" && !dict.mat) renderPicker("dictPick", startDict);
   if (v === "shad" && !shad.mat) renderPicker("shadPick", startShad);
+  if (v === "pron" && !pron.mat) renderPronPick();
   window.scrollTo(0, 0);
 }
 document.querySelectorAll("#tabs button").forEach(b => b.onclick = () => show(b.dataset.v));
@@ -1159,7 +1196,7 @@ $("shadQuit").onclick = async () => {
 };
 
 // ===== 記録 =====
-const MODE_JA = { conversation:"💬 会話", dictation:"✍︎ 聞き取り", shadowing:"🗣 シャドー", phrases:"📒 復習", quiz:"🎧 クイズ", lesson:"📅 レッスン" };
+const MODE_JA = { conversation:"💬 会話", dictation:"✍︎ 聞き取り", shadowing:"🗣 シャドー", pronunciation:"🎯 発音", phrases:"📒 復習", quiz:"🎧 クイズ", lesson:"📅 レッスン" };
 async function renderLog() {
   const since = addDays(today(), -7*12 - 7);
   const { data, error } = await sb.from("ek_sessions").select("id,created_at,mode,scene,minutes,score").gte("created_at", since + "T00:00:00").order("created_at", { ascending:false });
@@ -1201,6 +1238,185 @@ async function openLog(id) {
   $("lgClose").onclick = () => $("logDlg").close();
   $("logDlg").showModal();
 }
+
+// ===== 発音チェック（単語ごとの採点） =====
+// 英文を読み上げると、eikaiwa関数の pron が単語ごとに点数をつける。結果は ek_sessions（mode=pronunciation）に自動で残す
+const pron = { mat:null, i:0, results:[], at:0, running:false, rec:null, last:null, sel:null, saved:"", sid:null };
+const blobB64 = blob => new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(",")[1] || ""); r.onerror = rej; r.readAsDataURL(blob); });
+const yen = usd => typeof usd === "number" ? (usd * RATE < 0.1 ? "0.1円未満" : `約${(usd * RATE).toFixed(1)}円`) : "不明";
+const pcls = sc => sc >= 85 ? "g" : sc >= 60 ? "y" : "r";
+// 最近の発音の記録から、点数の低かった単語を集める（苦手な単語）
+async function weakWords() {
+  const { data } = await sb.from("ek_sessions").select("data,created_at").eq("mode","pronunciation").order("created_at", { ascending:false }).limit(30);
+  const m = new Map();
+  for (const s of data || []) for (const r of s.data?.results || []) for (const w of r.words || []) {
+    const k = norm(w.w); if (!k || k.length < 2) continue;
+    const o = m.get(k) || { w:k, n:0, low:0, sum:0 }; o.n++; o.sum += w.score; if (w.score < 70) o.low++; m.set(k, o);
+  }
+  return [...m.values()].filter(o => o.low > 0).sort((a,b) => (b.low - a.low) || (a.sum/a.n - b.sum/b.n)).slice(0, 12);
+}
+async function renderPronPick() {
+  const box = $("pronPick");
+  box.innerHTML = `
+    <p class="hint">英文を読み上げると、単語ごとに発音を100点満点で採点します。赤い単語・赤い文字が、ずれて聞こえた所です。単語を押すと、お手本と自分の声を聞き比べられます。</p>
+    <h2>1文だけ練習する</h2>
+    <textarea id="ppOne" style="min-height:56px" placeholder="例：Could you tell me the side effects of this medicine?" autocapitalize="sentences"></textarea>
+    <div class="row" style="margin-top:8px"><span class="grow"></span><button class="primary" id="ppOneGo">この文で始める</button></div>
+    <div id="ppWeak"></div>
+    <h2>フレーズ帳から</h2>
+    <div class="row"><button class="grow" id="ppPhrDue">今日の復習フレーズ</button><button class="grow" id="ppPhrNew">新しく追加した順</button></div>
+    <div id="ppMats"></div>`;
+  $("ppOneGo").onclick = () => {
+    const t = $("ppOne").value.trim(); if (!/[a-z]/i.test(t)) return toast("英文を入れてください");
+    const sentences = t.split(/(?<=[.!?])\s+|\n+/).map(x => x.trim()).filter(x => /[a-z]/i.test(x)).slice(0, 20).map(en => ({ en, ja:"" }));
+    startPron({ title:"自分で入れた英文", sentences });
+  };
+  const fromPhr = async due => {
+    let q = sb.from("ek_phrases").select("en,ja").order("created_at", { ascending:false }).limit(8);
+    if (due) q = sb.from("ek_phrases").select("en,ja").lte("next_review", today()).order("next_review").limit(8);
+    const { data, error } = await q;
+    if (error) return toast(error.message, 4000);
+    if (!data?.length) return toast(due ? "今日の復習フレーズはありません" : "フレーズ帳が空です");
+    startPron({ title: due ? "フレーズ帳（今日の復習）" : "フレーズ帳（新しい順）", sentences:data.map(p => ({ en:p.en, ja:p.ja || "" })) });
+  };
+  $("ppPhrDue").onclick = () => fromPhr(true); $("ppPhrNew").onclick = () => fromPhr(false);
+  // AIの教材・貼りつけ・最近の教材（シャドーイングと同じ部品）
+  const mb = $("ppMats"); mb.id = "ppMats"; renderPicker("ppMats", startPron);
+  try {
+    const ws = await weakWords();
+    if (ws.length) {
+      $("ppWeak").innerHTML = `<h2>苦手な単語</h2><div class="chips">${ws.map(o => `<span class="tag ng">${esc(o.w)} ${Math.round(o.sum/o.n)}点</span>`).join(" ")}</div>
+        <div class="row" style="margin-top:8px"><span class="grow"></span><button id="ppWeakGo">苦手な単語だけ練習</button></div>`;
+      $("ppWeakGo").onclick = () => startPron({ title:"苦手な単語", sentences:ws.slice(0, 8).map(o => ({ en:o.w, ja:"" })) });
+    }
+  } catch {}
+}
+function startPron(mat) {
+  Object.assign(pron, { mat, i:0, results:[], at:Date.now(), rec:null, last:null, sel:null, saved:"", sid:null });
+  $("pronPick").classList.add("hidden"); $("pronDone").classList.add("hidden"); $("pronRun").classList.remove("hidden"); $("pronQuit").classList.remove("hidden");
+  $("pronTitle").textContent = mat.title; paintPron();
+}
+function paintPronWords(words) {
+  const s = pron.mat.sentences[pron.i];
+  if (!words) { $("pEn").innerHTML = s.en.split(/\s+/).filter(Boolean).map(w => `<span>${esc(w)}</span>`).join(""); return; }
+  $("pEn").innerHTML = words.map(w => {
+    let inner;
+    if (w.marks) { let k = 0; inner = [...w.w].map(ch => /[A-Za-z']/.test(ch) ? (w.marks[k++] ? `<b class="bad">${esc(ch)}</b>` : esc(ch)) : esc(ch)).join(""); }
+    else inner = esc(w.w);
+    return `<span class="${pcls(w.score)}${pron.sel === w.i ? " sel" : ""}" data-wi="${w.i}">${inner}<small>${w.score}</small></span>`;
+  }).join("");
+  $("pEn").querySelectorAll("[data-wi]").forEach(el => el.onclick = () => { pron.sel = +el.dataset.wi; paintPronWords(words); showWordDetail(pron.last.words[pron.sel]); });
+}
+function paintPron() {
+  const s = pron.mat.sentences[pron.i];
+  $("pronPos").textContent = `${pron.i+1} / ${pron.mat.sentences.length}`;
+  $("pronBar").style.width = (pron.i / pron.mat.sentences.length * 100) + "%";
+  pron.last = null; pron.sel = null; pron.rec = null; paintPronWords(null);
+  $("pJa").textContent = s.ja || ""; $("pMine").disabled = true;
+  $("pResult").classList.add("hidden"); $("pStatus").textContent = "押して英文を読み上げ、終わったらもう一度押します"; $("pGo").classList.remove("on","busy");
+  ttsUrl(s.en).catch(()=>{});
+}
+// 自分の声の一部（start〜end 秒）だけ流す
+function playMine(start, end) {
+  if (!pron.rec) return;
+  stopAudio(); const my = playToken;
+  player.src = URL.createObjectURL(pron.rec.blob); player.playbackRate = 1;
+  const go = () => {
+    if (start != null) { try { player.currentTime = start; } catch {} }
+    player.play().catch(()=>{});
+    if (end != null) { const stop = () => { if (my !== playToken) return; if (player.currentTime >= end) player.pause(); else requestAnimationFrame(stop); }; requestAnimationFrame(stop); }
+  };
+  if (start != null && player.readyState < 1) player.onloadedmetadata = () => { player.onloadedmetadata = null; go(); }; else go();
+}
+function showWordDetail(w) {
+  const box = $("pWord"); if (!box || !w) return;
+  const tip = pron.last.tips?.words?.find(t => t.i === w.i);
+  const heardTxt = w.status === "miss" ? "聞き取れませんでした（抜けた・聞こえなかった）"
+    : w.heard && w.heard !== norm(w.w) ? `「${esc(w.heard)}」に聞こえました` : w.score >= 85 ? "はっきり聞こえました" : "合ってはいますが、少しあいまいに聞こえました";
+  box.innerHTML = `<div class="wdet"><div class="row"><b style="font-size:18px">${esc(w.w.replace(/[^A-Za-z'’-]/g,""))}</b><span class="tag ${w.score>=85?"ok":w.score<60?"ng":""}">${w.score}点</span><span class="grow"></span>
+      <button class="sm" id="pwModel">🔊 お手本</button><button class="sm" id="pwSlow">🐢</button><button class="sm" id="pwMine" ${w.start==null?"disabled":""}>🎧 自分</button></div>
+    <div class="hint" style="margin-top:6px">${heardTxt}</div>
+    ${tip ? `<div style="margin-top:6px;font-size:14px"><span class="tag b">${esc(tip.sound)}</span> ${esc(tip.tip_ja)}</div>` : ""}</div>`;
+  const word = w.w.replace(/[^A-Za-z'’-]/g, "");
+  $("pwModel").onclick = () => speak(word);
+  $("pwSlow").onclick = () => speak(word, S.slow);
+  $("pwMine").onclick = () => playMine(w.start, w.end);
+}
+$("pListen").onclick = () => speak(pron.mat.sentences[pron.i].en);
+$("pSlow").onclick = () => speak(pron.mat.sentences[pron.i].en, S.slow);
+$("pMine").onclick = () => playMine(null, null);
+$("pGo").onclick = async () => {
+  if (pron.running === "recording") { pron.running = "stopping"; return finishPronTake(); }
+  if (pron.running) return;
+  pron.running = "starting"; $("pResult").classList.add("hidden");
+  try {
+    stopAudio(); await recStart(); $("pGo").classList.add("on"); pron.running = "recording";
+    $("pStatus").textContent = "● 英文を読み上げてください（終わったら押す）";
+  } catch (e) { pron.running = false; $("pGo").classList.remove("on","busy"); await recStop(); toast(e.message?.includes("Permission")||e.name==="NotAllowedError" ? "マイクを許可してください" : e.message, 4000); }
+};
+async function finishPronTake() {
+  const s = pron.mat.sentences[pron.i];
+  $("pGo").classList.remove("on"); $("pGo").classList.add("busy"); $("pStatus").textContent = "採点しています…";
+  try {
+    const r = await recStop();
+    if (!r || r.seconds < 0.6 || r.blob.size < 1500) throw new Error("声が短すぎました。もう一度どうぞ");
+    pron.rec = r; $("pMine").disabled = false;
+    const d = await api("pron", { target:s.en, audio:await blobB64(r.blob), mime:r.blob.type || "audio/mp4", seconds:r.seconds });
+    pron.last = d;
+    pron.results[pron.i] = { en:s.en, said:d.heard, score:d.score, words:d.words.map(w => ({ w:w.w, score:w.score, heard:w.heard })) };
+    const last = pron.i >= pron.mat.sentences.length - 1;
+    const bad = d.words.filter(w => w.score < 60).length;
+    const e = d.engine || {};
+    $("pResult").innerHTML = `<div class="row"><span class="big" style="font-size:30px">${d.score}点</span><span class="hint">言えた単語 ${d.completeness}%</span><span class="grow"></span></div>
+      <div class="hint">${d.score>=90 ? "とてもきれいに伝わっています！" : d.score>=75 ? "よく伝わっています。黄色と赤の単語を押して聞き比べてみましょう。" : "赤い単語を押して、お手本と自分の声を聞き比べてからもう一度。"}</div>
+      ${d.tips?.overall_ja ? `<div style="margin-top:6px;font-size:14px">${esc(d.tips.overall_ja)}</div>` : ""}
+      <div class="hint" style="margin-top:6px">聞き取られた英語：${esc(d.heard || "（聞き取れませんでした）")}${d.extras?.length ? `　余計に聞こえた語：${esc(d.extras.join(", "))}` : ""}</div>
+      <div id="pWord">${bad ? "" : `<p class="hint">単語を押すと、お手本と自分の声を聞き比べられます。</p>`}</div>
+      <div class="row" style="margin-top:10px"><button class="sm" id="prAdd">＋フレーズ帳</button><span class="grow"></span><button class="sm" id="prRetry">もう一度</button><button class="primary" id="prNext">${last?"結果を見る":"次へ"}</button></div>
+      <p class="hint" style="margin-top:8px">今回の料金：${yen(d.usd)}（聞き取り ${esc(e.listen||"")}${e.timing ? `・単語の位置 ${esc(e.timing)}` : ""}${e.tips ? `・コツ ${esc(e.tips)}` : ""}）${e.logprobs ? "" : "<br>※今回は聞き取りの確かさが取れなかったので、合っている語は一律90点です"}</p>`;
+    $("pResult").classList.remove("hidden");
+    paintPronWords(d.words);
+    const worst = [...d.words].sort((a,b) => a.score - b.score)[0];
+    if (worst && worst.score < 85) { pron.sel = worst.i; paintPronWords(d.words); showWordDetail(worst); }
+    $("prAdd").onclick = ev => savePhrase({ en:s.en, ja:s.ja, scene:"発音チェック" }, ev.target);
+    $("prRetry").onclick = () => paintPron();
+    $("prNext").onclick = () => { if (last) return finishPron(); pron.i++; paintPron(); };
+    $("pStatus").textContent = "";
+  } catch (e) { toast(e.message, 4000); $("pStatus").textContent = "押して英文を読み上げ、終わったらもう一度押します"; }
+  $("pGo").classList.remove("busy"); pron.running = false;
+}
+// 1回の練習は1行。途中で記録したあとに続けたときは、同じ行を書き直す
+async function savePron() {
+  const r = pron.results.filter(Boolean);
+  if (!r.length || pron.saved === r.length + ":" + r.reduce((a,x)=>a+x.score,0)) return;
+  const key = r.length + ":" + r.reduce((a,x)=>a+x.score,0);
+  const avg = Math.round(r.reduce((a,x)=>a+x.score,0)/r.length);
+  const row = { mode:"pronunciation", scene:pron.mat.title, minutes:Math.max(1,Math.round((Date.now()-pron.at)/60000)), score:avg, data:{ results:r } };
+  const { data, error } = pron.sid ? await sb.from("ek_sessions").update(row).eq("id", pron.sid).select("id").single()
+    : await sb.from("ek_sessions").insert(row).select("id").single();
+  if (error) return toast("記録できませんでした：" + error.message, 4000);
+  pron.sid = data?.id || pron.sid; pron.saved = key;
+}
+async function finishPron() {
+  stopAudio(); const r = pron.results.filter(Boolean);
+  const avg = r.length ? Math.round(r.reduce((a,x)=>a+x.score,0)/r.length) : 0;
+  $("pronRun").classList.add("hidden"); $("pronQuit").classList.add("hidden"); $("pronDone").classList.remove("hidden");
+  const weak = r.flatMap(x => x.words).filter(w => w.score < 70);
+  $("pronDone").innerHTML = `<div class="card" style="text-align:center"><div class="hint">平均</div><div class="big">${avg}点</div><div class="hint">${esc(pron.mat.title)}</div></div>
+    ${weak.length ? `<h2>点数の低かった単語</h2><div class="chips">${weak.map(w=>`<span class="tag ng">${esc(w.w.replace(/[^A-Za-z'’-]/g,""))} ${w.score}点</span>`).join(" ")}</div>` : ""}
+    ${r.map(x=>`<div class="item"><div class="t"><b>${esc(x.en)}</b><small>${esc(x.said||"（聞き取れず）")}</small></div><span class="tag ${x.score>=85?"ok":x.score<60?"ng":""}">${x.score}点</span></div>`).join("")}
+    <div class="row" style="margin-top:16px"><button class="grow" id="pdAgain">もう一度</button><button class="primary grow" id="pdNew">ほかの英文</button></div>`;
+  $("pdAgain").onclick = () => startPron(pron.mat);
+  $("pdNew").onclick = () => { pron.mat = null; $("pronDone").classList.add("hidden"); $("pronPick").classList.remove("hidden"); renderPronPick(); };
+  await savePron();
+}
+// 途中でほかのタブへ移ったときも、採点した分は記録に残す
+function pronLeave() { if (recState) recStop(); pron.running = false; savePron(); }
+$("pronQuit").onclick = async () => {
+  if (recState) await recStop(); pron.running = false;
+  if (pron.results.filter(Boolean).length) return finishPron();
+  stopAudio(); pron.mat = null; $("pronRun").classList.add("hidden"); $("pronQuit").classList.add("hidden"); $("pronPick").classList.remove("hidden"); renderPronPick();
+};
 
 // ===== カリキュラム（今日のレッスン） =====
 const GOAL = "海外旅行・仕事（学会での会話、医師への説明、英語論文）・日常会話・TOEIC";

@@ -2,6 +2,7 @@
 // action:
 //   transcribe（話した英語の聞き取り・multipart） / chat（会話の相手） / hint（詰まったときの助け舟）
 //   review（会話後の添削） / material（ディクテーション・シャドーイングの教材） / tts（英語の読み上げ）
+//   pron（発音の採点：読み上げた音声を聞き取り、お題の単語ごとに点数をつける）
 // 使うシークレット: ALLOWED_EMAIL, OPENAI_API_KEY（openai_api_key でも可）, ANTHROPIC_API_KEY, SUPABASE_ANON_KEY
 // モデルは共通設定（app_settings / eikaiwa）で切り替える
 import { encodeBase64 } from "jsr:@std/encoding@1/base64";
@@ -80,6 +81,7 @@ Deno.serve(async (req) => {
       case "tts": return json(await tts(b));
       case "lesson": return json(await lesson(b));
       case "handwriting": return json(await handwriting(b));
+      case "pron": return json(await pron(b));
     }
     return json({ error: "不明な処理" }, 400);
   } catch (e) {
@@ -467,4 +469,222 @@ async function tts(b: any) {
   }
   const buf = new Uint8Array(await r.arrayBuffer());
   return { audio: encodeBase64(buf), mime: "audio/mpeg" };
+}
+
+
+// ---------- 発音の採点 ----------
+// しくみ：読み上げた音声を、お題を教えずに OpenAI の聞き取り（pron_model）にかける。
+//   ・聞き取れた単語とお題を並べて、合っている／別の語に聞こえた／抜けた を判定
+//   ・合っている語は、聞き取りの確かさ（logprobs）を点数にする（はっきり聞こえた語ほど高い）
+//   ・別の語に聞こえた語は、つづりを比べて違う所を赤く（例：light が right に聞こえた → l が赤）
+//   ・単語ごとの自分の声の位置（秒）は whisper-1 の単語タイムスタンプ（pron_timing_model、空にすると使わない）
+//   ・点数の低い語には、AI（pron_tip_model）が日本語で発音のコツをつける
+// 音素（舌の位置など）を直接測るものではなく、「英語の聞き取りAIに、言いたい語として確かに聞こえたか」を測る
+const PRON_CONTR: Record<string, string> = { "i'm":"i am","you're":"you are","we're":"we are","they're":"they are","he's":"he is","she's":"she is","it's":"it is","that's":"that is",
+  "there's":"there is","what's":"what is","let's":"let us","i've":"i have","you've":"you have","we've":"we have","they've":"they have","i'll":"i will",
+  "you'll":"you will","we'll":"we will","they'll":"they will","it'll":"it will","i'd":"i would","you'd":"you would","we'd":"we would","don't":"do not",
+  "doesn't":"does not","didn't":"did not","can't":"can not","cannot":"can not","won't":"will not","isn't":"is not","aren't":"are not","wasn't":"was not",
+  "weren't":"were not","haven't":"have not","hasn't":"has not","wouldn't":"would not","shouldn't":"should not","couldn't":"could not","gonna":"going to","wanna":"want to" };
+const PRON_NUM = ["zero","one","two","three","four","five","six","seven","eight","nine","ten","eleven","twelve","thirteen","fourteen","fifteen","sixteen","seventeen","eighteen","nineteen","twenty"];
+const pnorm = (w: string) => w.toLowerCase().replace(/[’‘]/g, "'").replace(/[^a-z0-9'%-]/g, "").replace(/^'+|'+$/g, "");
+// 表示用の単語（元の形）ごとに、比べる用のキー列を作る
+function pronWords(s: string) {
+  const out: { show: string; keys: string[] }[] = [];
+  for (const raw of String(s).replace(/[—–]/g, " ").split(/\s+/)) {
+    const n = pnorm(raw); if (!n) continue;
+    const keys = (PRON_CONTR[n] || (/^\d+$/.test(n) && +n <= 20 ? PRON_NUM[+n] : n)).split(/[\s-]+/).filter(Boolean);
+    out.push({ show: raw, keys });
+  }
+  return out;
+}
+function editDist(a: string, b: string) {
+  const d = Array.from({ length: a.length + 1 }, (_, i) => [i, ...Array(b.length).fill(0)]);
+  for (let j = 1; j <= b.length; j++) d[0][j] = j;
+  for (let i = 1; i <= a.length; i++) for (let j = 1; j <= b.length; j++)
+    d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+  return d;
+}
+const simOf = (a: string, b: string) => { const m = Math.max(a.length, b.length); return m ? 1 - editDist(a, b)[a.length][b.length] / m : 1; };
+// お手本の語 a のうち、聞こえた語 b と違う文字に印をつける
+function letterDiff(a: string, b: string) {
+  const d = editDist(a, b); const bad = Array(a.length).fill(false);
+  let i = a.length, j = b.length;
+  while (i > 0 || j > 0) {
+    if (i > 0 && j > 0 && d[i][j] === d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1)) { if (a[i - 1] !== b[j - 1]) bad[i - 1] = true; i--; j--; }
+    else if (i > 0 && d[i][j] === d[i - 1][j] + 1) { bad[i - 1] = true; i--; }
+    else { if (i > 0) bad[i - 1] = true; else if (a.length) bad[0] = true; j--; }
+  }
+  return bad;
+}
+async function openaiTranscribe(file: Blob, name: string, model: string, extra: Record<string, string | string[]>) {
+  const fd = new FormData();
+  fd.append("file", file, name); fd.append("model", model); fd.append("language", "en");
+  for (const [k, v] of Object.entries(extra)) for (const x of Array.isArray(v) ? v : [v]) fd.append(k, x);
+  const r = await fetch("https://api.openai.com/v1/audio/transcriptions", { method: "POST", headers: { Authorization: `Bearer ${env("OPENAI_API_KEY")}` }, body: fd });
+  const t = await r.text();
+  if (!r.ok) throw new Error(`聞き取り（${model}）: ${t.slice(0, 200)}`);
+  return JSON.parse(t);
+}
+const PRON_TIP_TOOL = {
+  name: "pron_tips",
+  description: "Japanese pronunciation tips for words the learner got wrong",
+  input_schema: {
+    type: "object",
+    properties: {
+      overall_ja: { type: "string", description: "全体へのひとこと（日本語、60字以内、やさしく具体的に）" },
+      words: { type: "array", items: { type: "object", properties: {
+        i: { type: "integer", description: "word index given" },
+        sound: { type: "string", description: "その語で気をつける音（例: L / th / 語尾の d / 母音 æ）" },
+        tip_ja: { type: "string", description: "日本語の短いコツ（50字以内）。口や舌の動かし方を具体的に" },
+      }, required: ["i", "sound", "tip_ja"] } },
+    },
+    required: ["overall_ja", "words"],
+  },
+};
+// deno-lint-ignore no-explicit-any
+async function pron(b: any) {
+  const target = String(b.target ?? "").trim().slice(0, 400);
+  if (!target) throw new Error("お題の英文がありません");
+  const words = pronWords(target);
+  if (!words.length) throw new Error("お題に英単語がありません");
+  const bytes = b64ToBytes(String(b.audio ?? ""));
+  if (bytes.length < 2000) throw new Error("声が短すぎるか、録音できていません");
+  const mime = String(b.mime || "audio/wav");
+  const ext = mime.includes("wav") ? "wav" : mime.includes("webm") ? "webm" : "m4a";
+  const file = new Blob([bytes], { type: mime });
+  const seconds = Math.max(0.5, Math.min(120, Number(b.seconds) || 5));
+  const model = await setting("pron_model", await setting("transcribe_model", "gpt-transcribe"));
+  const timingModel = await setting("pron_timing_model", "whisper-1");
+  const prices = ((await appSettings())["global.prices"] ?? {}) as Record<string, any>;
+  const notes: string[] = [];
+
+  // 1) お題を教えずに聞き取る（教えると、言えていなくても正しい語に直されてしまうため）
+  const prompt = "Transcribe exactly what the speaker pronounces, word by word. If a word is mispronounced, write the word it actually sounds like. Do not correct or guess the intended word.";
+  const main = (async () => {
+    try {
+      return { d: await openaiTranscribe(file, `speech.${ext}`, model, { response_format: "json", prompt, "include[]": "logprobs", temperature: "0" }), lp: true };
+    } catch (e) {
+      notes.push(`確かさ（logprobs）なしで聞き取りました: ${(e as Error).message.slice(0, 120)}`);
+      return { d: await openaiTranscribe(file, `speech.${ext}`, model, { response_format: "json", prompt }), lp: false };
+    }
+  })();
+  // 2) 単語ごとの位置（自分の声をその語だけ聞き直すため）
+  const timing = timingModel ? openaiTranscribe(file, `speech.${ext}`, timingModel, { response_format: "verbose_json", "timestamp_granularities[]": "word", prompt, temperature: "0" })
+    .catch((e) => { notes.push(`単語の位置は取れませんでした: ${(e as Error).message.slice(0, 120)}`); return null; }) : Promise.resolve(null);
+  const [{ d, lp }, tm] = await Promise.all([main, timing]);
+  const heardText = String(d.text ?? "").trim();
+
+  // 聞こえた単語に「確かさ」をつける（トークンの logprob を文字の位置で単語に割り当て、平均する）
+  // deno-lint-ignore no-explicit-any
+  const lps: { token: string; logprob: number }[] = lp && Array.isArray(d.logprobs) ? d.logprobs.map((x: any) => ({ token: String(x.token ?? ""), logprob: Number(x.logprob ?? 0) })) : [];
+  const joined = lps.map((x) => x.token).join("");
+  const base = joined && heardText && joined.trim() === heardText ? joined.indexOf(heardText.charAt(0)) : -1;
+  const heard: { k: string; conf: number | null }[] = [];
+  {
+    const re = /\S+/g; let m: RegExpExecArray | null;
+    while ((m = re.exec(heardText))) {
+      const n = pnorm(m[0]); if (!n) continue;
+      let conf: number | null = null;
+      if (base >= 0) {
+        const s0 = base + m.index, s1 = s0 + m[0].length; let pos = 0; const got: number[] = [];
+        for (const t of lps) { const a = pos, z = pos + t.token.length; pos = z; if (z > s0 && a < s1 && /[A-Za-z0-9]/.test(t.token)) got.push(t.logprob); }
+        if (got.length) conf = Math.exp(got.reduce((x, y) => x + y, 0) / got.length);
+      }
+      const keys = (PRON_CONTR[n] || (/^\d+$/.test(n) && +n <= 20 ? PRON_NUM[+n] : n)).split(/[\s-]+/).filter(Boolean);
+      for (const k of keys) heard.push({ k, conf });
+    }
+  }
+  if (lp && base < 0 && heardText) notes.push("確かさを単語に割り当てられなかったので、合っている語は一律の点です");
+
+  // お題のキー列（どの表示語に属するか）
+  const ref: { k: string; wi: number }[] = [];
+  words.forEach((w, wi) => w.keys.forEach((k) => ref.push({ k, wi })));
+  // 並べる（置き換えは、つづりが近いほど安い）
+  const n = ref.length, mm = heard.length;
+  const C = Array.from({ length: n + 1 }, () => new Float64Array(mm + 1));
+  const sub = (i: number, j: number) => ref[i].k === heard[j].k ? 0 : 1.6 - 0.8 * simOf(ref[i].k, heard[j].k);
+  for (let i = 0; i <= n; i++) C[i][0] = i; for (let j = 0; j <= mm; j++) C[0][j] = j;
+  for (let i = 1; i <= n; i++) for (let j = 1; j <= mm; j++) C[i][j] = Math.min(C[i - 1][j] + 1, C[i][j - 1] + 1, C[i - 1][j - 1] + sub(i - 1, j - 1));
+  type Op = { t: "ok" | "sub" | "miss"; ri: number; hj?: number } | { t: "extra"; hj: number };
+  const ops: Op[] = []; let i = n, j = mm;
+  while (i > 0 || j > 0) {
+    if (i > 0 && j > 0 && Math.abs(C[i][j] - (C[i - 1][j - 1] + sub(i - 1, j - 1))) < 1e-9) { ops.push({ t: ref[i - 1].k === heard[j - 1].k ? "ok" : "sub", ri: i - 1, hj: j - 1 }); i--; j--; }
+    else if (i > 0 && Math.abs(C[i][j] - (C[i - 1][j] + 1)) < 1e-9) { ops.push({ t: "miss", ri: i - 1 }); i--; }
+    else { ops.push({ t: "extra", hj: j - 1 }); j--; }
+  }
+  ops.reverse();
+
+  // 単語ごとの点数（お題の表示語ごと。短縮形は中の語の平均）
+  // deno-lint-ignore no-explicit-any
+  const per: any[] = words.map((w) => ({ w: w.show, parts: [] as any[] }));
+  const extras: string[] = [];
+  for (const o of ops) {
+    if (o.t === "extra") { extras.push(heard[o.hj].k); continue; }
+    const r = ref[o.ri];
+    if (o.t === "ok") {
+      const c = heard[o.hj!].conf;
+      // 確かさ 1.0 → 100点、0.5 → 約75点、0.2 → 約60点（合っている語は最低 50 点）
+      const sc = c == null ? 90 : Math.round(50 + 50 * Math.pow(c, 0.6));
+      per[r.wi].parts.push({ k: r.k, t: "ok", conf: c, score: sc, hj: o.hj });
+    } else if (o.t === "sub") {
+      const h = heard[o.hj!].k, sim = simOf(r.k, h);
+      per[r.wi].parts.push({ k: r.k, t: "sub", heard: h, score: Math.round(10 + 35 * sim), bad: letterDiff(r.k, h), hj: o.hj });
+    } else per[r.wi].parts.push({ k: r.k, t: "miss", score: 0 });
+  }
+  // 単語の位置（whisper の単語を、聞こえた単語の順番で対応させる）
+  // deno-lint-ignore no-explicit-any
+  const tw: { k: string; start: number; end: number }[] = (tm?.words ?? []).flatMap((x: any) => {
+    const n = pnorm(String(x.word ?? "")); if (!n) return [];
+    const keys = (PRON_CONTR[n] || (/^\d+$/.test(n) && +n <= 20 ? PRON_NUM[+n] : n)).split(/[\s-]+/).filter(Boolean);
+    return keys.map((k) => ({ k, start: Number(x.start), end: Number(x.end) }));
+  });
+  const hjTime = new Map<number, { start: number; end: number }>();
+  if (tw.length) {
+    // heard と tw をつづりで並べて対応づける
+    const A = heard.map((h) => h.k), B = tw.map((t) => t.k);
+    const L = Array.from({ length: A.length + 1 }, () => new Int16Array(B.length + 1));
+    for (let x = A.length - 1; x >= 0; x--) for (let y = B.length - 1; y >= 0; y--) L[x][y] = A[x] === B[y] ? L[x + 1][y + 1] + 1 : Math.max(L[x + 1][y], L[x][y + 1]);
+    let x = 0, y = 0;
+    while (x < A.length && y < B.length) { if (A[x] === B[y]) { hjTime.set(x, tw[y]); x++; y++; } else if (L[x + 1][y] >= L[x][y + 1]) x++; else y++; }
+  }
+  const out = per.map((p, wi) => {
+    const parts = p.parts;
+    const score = parts.length ? Math.round(parts.reduce((s: number, x: any) => s + x.score, 0) / parts.length) : 0;
+    const status = parts.every((x: any) => x.t === "ok") ? "ok" : parts.some((x: any) => x.t === "ok" || x.t === "sub") ? "sub" : "miss";
+    const heardW = parts.filter((x: any) => x.t !== "miss").map((x: any) => x.t === "sub" ? x.heard : x.k).join(" ");
+    // 表示語の文字ごとに赤印（1語だけのときに、つづりの違う所）
+    let marks: boolean[] | null = null;
+    const letters = p.w.replace(/[^A-Za-z']/g, "");
+    if (parts.length === 1 && parts[0].t === "sub" && letters.toLowerCase().replace(/'/g, "") === parts[0].k.replace(/'/g, "")) marks = parts[0].bad;
+    const times = parts.map((x: any) => x.hj != null ? hjTime.get(x.hj) : null).filter(Boolean) as { start: number; end: number }[];
+    const confs = parts.map((x: any) => x.conf).filter((c: any) => typeof c === "number");
+    return { i: wi, w: p.w, score, status, heard: heardW, conf: confs.length ? Math.round(Math.min(...confs) * 100) / 100 : null, marks,
+      start: times.length ? Math.max(0, times[0].start - 0.05) : null, end: times.length ? times[times.length - 1].end + 0.08 : null };
+  });
+  const score = Math.round(out.reduce((s, x) => s + x.score, 0) / out.length);
+  const completeness = Math.round(out.filter((x) => x.status !== "miss").length / out.length * 100);
+
+  // 3) 点数の低い語に、日本語のコツ
+  const weak = out.filter((x) => x.score < 80).slice(0, 8);
+  let tips: { overall_ja: string; words: { i: number; sound: string; tip_ja: string }[] } | null = null;
+  let tipUsd: number | null = 0; let tipModel = "";
+  if (weak.length) {
+    try {
+      tipModel = await setting("pron_tip_model", await setting("chat_model", "claude-haiku-5-5"));
+      const list = weak.map((x) => `#${x.i} "${x.w}": ${x.status === "miss" ? "not heard at all" : x.heard && x.heard !== pnorm(x.w) ? `heard as "${x.heard}"` : `recognized but unclear (confidence ${x.conf ?? "?"})`}`).join("\n");
+      const r = await claude(tipModel,
+        "You are a pronunciation coach for Japanese adult learners of American English. Based ONLY on how a speech recognizer heard each word, say which sound most likely went wrong and give a short, concrete tip in Japanese (mouth/tongue/lips). Typical Japanese issues: L/R, th, f/v, final consonants with extra vowels, æ/ʌ/ɑ, word stress. Be honest that it's a likely cause.",
+        [{ role: "user", content: `Target sentence: "${target}"\nWhat the recognizer heard: "${heardText}"\nWeak words:\n${list}` }], PRON_TIP_TOOL, 900);
+      tips = r.out; tipUsd = r.usd;
+    } catch (e) { notes.push(`コツをつけられませんでした: ${(e as Error).message.slice(0, 100)}`); }
+  }
+  const pm = prices[`${model}_per_min`], tpm = timingModel ? prices[`${timingModel}_per_min`] : 0;
+  const cost = {
+    listen: typeof pm === "number" ? seconds / 60 * pm : null,
+    timing: timingModel ? (typeof tpm === "number" && tm ? seconds / 60 * tpm : tm ? null : 0) : 0,
+    tips: weak.length ? tipUsd : 0,
+  };
+  const usd = Object.values(cost).every((v) => typeof v === "number") ? Object.values(cost).reduce((a: number, v) => a + (v as number), 0) : null;
+  return { target, heard: heardText, words: out, extras, score, completeness, tips, notes,
+    engine: { listen: model, logprobs: lp && base >= 0, timing: tm ? timingModel : "", tips: tipModel }, cost, usd };
 }
