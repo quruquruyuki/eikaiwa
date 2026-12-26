@@ -1654,7 +1654,7 @@ $("loginForm").onsubmit = async e => {
   e.preventDefault(); $("lBtn").disabled = true; $("lMsg").textContent = "";
   const { error } = await sb.auth.signInWithPassword({ email:$("lEmail").value.trim(), password:$("lPass").value });
   $("lBtn").disabled = false;
-  if (error) { $("lMsg").textContent = "ログインできませんでした：" + error.message; return; }
+  if (error) { $("lMsg").textContent = "ログインできませんでした：" + error.message; window.Motion?.shake($("lMsg").closest("form")||$("lMsg").parentElement); return; }
   $("lPass").value = ""; show("today"); loadRate();
 };
 document.addEventListener("visibilitychange", () => { if (document.hidden && recState) recStop(); });
