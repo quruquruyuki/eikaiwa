@@ -21,3 +21,6 @@ iPhone向けの英会話練習アプリ（GitHub Pages＋Supabase）。
   - 読み上げ：OpenAI（`tts_model` / `tts_voice`）。失敗したときは端末の声
 - モデルは共通設定 `app_settings` の `eikaiwa` で切り替え
 - 使うシークレット：`ALLOWED_EMAIL`、`OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`SUPABASE_ANON_KEY`（ほかのアプリと共通）
+
+## 動き
+全アプリ共通の動き（https://quruquruyuki.github.io/motion/）を読み込んでいます。ボタンの押し心地、読み込み中の文字、一覧の出方などが自動でつきます。止めたいときは `<html data-motion="off">`。
